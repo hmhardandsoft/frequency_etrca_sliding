@@ -1,0 +1,65 @@
+{
+  "unit_tests_passed": 40,
+  "runs": {
+    "smoke_100ms": {
+      "passed": true,
+      "errors": [],
+      "simulated": true,
+      "window_ms": 100.0,
+      "step_ms": 25.0,
+      "time_slots": 40,
+      "training_windows": 626,
+      "training_count_min": 3,
+      "replayed_predictions": 651,
+      "independent_score_checks": 651,
+      "test_trials_completed": 4,
+      "completed_per_target": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "physical_display_or_human_accuracy_validated": false
+    },
+    "smoke_full_500ms": {
+      "passed": true,
+      "errors": [],
+      "simulated": true,
+      "window_ms": 500,
+      "step_ms": 25,
+      "time_slots": 40,
+      "training_windows": 5626,
+      "training_count_min": 30,
+      "replayed_predictions": 4945,
+      "independent_score_checks": 4945,
+      "test_trials_completed": 32,
+      "completed_per_target": [
+        8,
+        8,
+        8,
+        8
+      ],
+      "physical_display_or_human_accuracy_validated": false
+    },
+    "smoke_500ms_step50": {
+      "passed": true,
+      "errors": [],
+      "simulated": true,
+      "window_ms": 500.0,
+      "step_ms": 50.0,
+      "time_slots": 20,
+      "training_windows": 281,
+      "training_count_min": 3,
+      "replayed_predictions": 330,
+      "independent_score_checks": 330,
+      "test_trials_completed": 4,
+      "completed_per_target": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "physical_display_or_human_accuracy_validated": false
+    }
+  }
+}
