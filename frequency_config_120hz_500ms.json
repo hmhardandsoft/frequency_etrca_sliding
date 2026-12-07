@@ -1,4 +1,6 @@
 {
+  "task_m": 4,
+  "method": "eTRCA",
   "target_frequencies": [
     9,
     10,
@@ -10,6 +12,8 @@
   "window_ms": 500,
   "step_ms": 25,
   "decimation": 2,
+  "eeg_channels": [0, 2, 3, 4, 5, 6],
+  "reference_channels": [1, 7],
   "training_blocks": 10,
   "train_trial_seconds": 5,
   "skip_seconds": 1,
@@ -25,5 +29,20 @@
   ],
   "enable_notch": true,
   "notch_hz": 50,
-  "enable_rereference": false
+  "notch_q": 30,
+  "filter_order": 4,
+  "enable_rereference": false,
+  "test_warmup_seconds": 0,
+  "feedback": true,
+  "timing_diagnostics": true,
+  "gc_policy": "stimulus_paused",
+  "ring_seconds": 120,
+  "catchup_max_seconds": 0.02,
+  "catchup_hold_seconds": 0.25,
+  "max_prediction_lag_seconds": 0.1,
+  "fit_timeout_seconds": 90,
+  "fit_threads": 1,
+  "fit_shutdown_seconds": 5,
+  "no_data_timeout_seconds": 3,
+  "seed": 20261104
 }

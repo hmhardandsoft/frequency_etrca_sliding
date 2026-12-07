@@ -1,5 +1,122 @@
 # 软件验证记录
 
+## 2026-12-07：与 LDA 同步 GC 共通行为
+
+`Config` 与两份正式配置默认改为 `stimulus_paused`，保留另外两种模式。
+同步已呈现阶段及长间隔分类；退出先完成空白交换并记录结束时间，再恢复 GC、停止进程和保存。
+清理步骤失败时继续处理其他步骤，外层独立恢复原 GC 开关并尝试保存策略记录。
+frequency 没有追加训练回退，未引入 LDA 的 `resume_training()` 或追加训练逻辑。
+CATCHUP 重新累计的是连续追赶就绪时间，不重置阶段超时、刺激帧或正式测试计时。
+
+完整回归 `python -m unittest discover -q`：**56 项全部通过**。
+新增 6 项测试覆盖默认配置、关闭探针时的呈现边界、长间隔分类及汇总、CATCHUP 就绪保持、
+外层异常恢复，以及显示主循环中的清屏/进程等待/诊断解绑/日志保存故障注入。
+Windows 沙箱下旧反馈测试的 `tempfile.TemporaryDirectory()` 出现访问拒绝；
+经工具权限流程在沙箱外执行同一套测试后全部通过，没有修改该旧测试以绕过校验。
+
+使用两份正式 JSON（保留当前 `test_warmup_seconds=0`），只覆盖为 1 个训练 block、
+每类 1 次测试、`min_samples=2`、测试种子 123，未用命令行覆盖 GC 策略：
+
+| 输出目录 | 窗长 | 训练窗口 | 重放预测 / 独立分数核对 | 反馈审计 |
+|---|---:|---:|---:|---|
+| `smoke_gc_sync_100` | 100 ms | 626 | 648 / 648 | 通过 |
+| `smoke_gc_sync_500` | 500 ms | 563 | 632 / 632 | 通过 |
+
+两次均完整结束，四类各完成 1 次；`validate_sliding_run.py` 与 `verify_feedback_run.py`
+全部通过。主动完整回收分别发生于 waiting、catchup；已呈现 TRAIN/WARMUP/ONLINE 期间
+GC 事件为 0。DRAIN 后恢复、测试前暂停、结束后恢复的检查点符合预期，退出无清理错误，
+临时训练目录已清理。headless 记录明确为 `ended_at_basis="headless"`，不声称完成真实屏幕交换。
+
+复现命令（输出目录需尚不存在）：
+
+```powershell
+python -m unittest discover -q
+python frequency_etrca_sliding.py --config frequency_config_120hz.json --simulate --headless --training-blocks 1 --min-samples 2 --test-trials-per-target 1 --test-seed 123 --output smoke_gc_sync_100
+python frequency_etrca_sliding.py --config frequency_config_120hz_500ms.json --simulate --headless --training-blocks 1 --min-samples 2 --test-trials-per-target 1 --test-seed 123 --output smoke_gc_sync_500
+python validate_sliding_run.py smoke_gc_sync_100
+python validate_sliding_run.py smoke_gc_sync_500
+python verify_feedback_run.py smoke_gc_sync_100
+python verify_feedback_run.py smoke_gc_sync_500
+```
+
+下一步实机验证：
+
+1. 120 Hz 下分别运行 100 ms、500 ms 的正式完整配置，固定测试种子，各重复至少两次。
+   使用默认 `stimulus_paused`，检查 `stimulus` 长间隔及 GC 重叠、采集/解码积压和主进程内存趋势，
+   同时检查 `transition`，尤其最后一帧刺激到空白交换的间隔；空白期长间隔单独报告。
+2. 分别在训练中、拟合中、测试中按 Esc，确认先清屏，进程正常退出，`gc_policy.json` 的原开关恢复，
+   `shutdown.json` 记录成功交换且无清理错误；中途退出的 `completed=false` 属预期。
+3. 对完整运行再执行重放及反馈校验。如出现新的刺激长帧，再用相同配置的 `default/precollect`
+   配对定位；无需把三模式对照作为每次正式实验的必经步骤。
+
+模拟只验证软件流程和结果一致性，真实刷新间隔及放大器连续性仍需上述实机检查。
+
+## 2026-12-06：GC 长帧定位开关
+
+新增 `default`、`precollect`、`stimulus_paused` 三种主进程对照模式，默认保持自动 GC。
+49 项完整回归通过，随后新增的真实主循环异常恢复专项也通过（当前共 50 项测试）。
+GC 专项覆盖不改变默认策略、主动回收次数、刺激阶段禁止主动回收、恢复原开关、
+Windows 主进程内存采样、事件阶段归属，以及 spawn 子进程仍开启自动 GC。
+异常专项在暂停 GC 后注入主循环错误，确认退出恢复与临时训练文件清理。
+
+`smoke_gc_paused` 使用 500 ms、一个训练 block、每类一次测试：完整模拟流程通过；
+563 个训练窗口、651 次预测通过回放与独立分数核对，反馈审计通过。
+两次主动回收分别在 waiting 和 catchup，TRAIN/WARMUP/ONLINE 没有记录 GC，退出开关恢复。
+
+```powershell
+python frequency_etrca_sliding.py --config frequency_config_120hz_500ms.json --gc-policy stimulus_paused --simulate --headless --training-blocks 1 --min-samples 2 --test-trials-per-target 1 --test-seed 123 --output smoke_gc_paused
+python validate_sliding_run.py smoke_gc_paused
+python verify_feedback_run.py smoke_gc_paused
+```
+
+以上验证控制流程，不证明真实显示长帧已消除。实机需按 README 的三种模式运行完整
+10-block 对照，比较刺激阶段长帧、GC 事件、内存增长及采集/解码连续性。
+
+## 2026-12-06：独立进程拟合
+
+最终代码执行 `python -m unittest discover -q`：**44 项全部通过**。
+Windows 沙箱中原有 `tempfile` 测试遇到目录权限错误，完整测试改在沙箱外执行后通过；
+新增进程测试在沙箱内也通过。错误任务 ID 和取消测试会有预期的子进程异常输出。
+
+新增验证覆盖：
+
+- 100 ms / 25 ms 步长和 500 ms / 50 ms 步长的独立进程拟合，训练索引、
+  计数、模板、预测标签与直接拟合一致，分数容差 `rtol=atol=1e-10`。
+- 人为阻塞拟合时，真实解码子进程继续消费数据；父进程确认拟合进程退出前不安装模型。
+- 拒绝错误任务 ID、损坏模型和错误训练快照；等待阶段取消、拟合中取消、强制终止及超时门控。
+- 子进程停止后关闭映射并清理临时文件。
+
+端到端模拟使用 6 通道、40 槽、单训练 block、每类一次测试、`min_samples=2`，
+不是默认 10-block 完整负载。运行命令（输出目录不能预先存在）：
+
+```powershell
+python frequency_etrca_sliding.py --config frequency_config_120hz.json --simulate --headless --training-blocks 1 --min-samples 2 --test-trials-per-target 1 --test-seed 123 --output smoke_fit_100ms
+python frequency_etrca_sliding.py --config frequency_config_120hz_500ms.json --simulate --headless --training-blocks 1 --min-samples 2 --test-trials-per-target 1 --test-seed 123 --output smoke_fit_500ms
+python validate_sliding_run.py smoke_fit_100ms
+python validate_sliding_run.py smoke_fit_500ms
+python verify_feedback_run.py smoke_fit_100ms
+python verify_feedback_run.py smoke_fit_500ms
+```
+
+两次完整流程及两个审计程序均通过：
+
+| 窗长 | 训练窗口 | 回放及独立分数检查 | 封存耗时 | 纯拟合耗时 | 封存后至安装期间解码批数 / 最大批末积压 |
+|---|---:|---:|---:|---:|---:|
+| 100 ms | 626 | 651 | 4.07 ms | 12.66 ms | 90 / 0 样本 |
+| 500 ms | 563 | 652 | 8.79 ms | 20.53 ms | 79 / 10 样本（5 ms） |
+
+这是单次软件模拟的记录，不是最坏时延保证。两次均在拟合进程退出后安装模型，
+之后才出现测试就绪提示；最终临时训练目录均已清理。
+
+另用 `fit_timeout_seconds=0.000001`、`fit_shutdown_seconds=0.05`、2 秒环形缓冲区
+运行 `smoke_fit_timeout`：按预期以返回码 1 结束，没有安装模型或进入测试，临时文件清理通过。
+
+下一步依次验证：默认 10-block 的 100/500 ms 软件完整负载；真实放大器与显示器完整协议；
+检查 `fit_lifecycle.json`、`decoder_batches.csv`、帧时序及预测发布延迟；
+最后测试实际设备断开和拟合/保存期间人工退出。真实显示时序和被试识别准确率尚未验证。
+
+## 历史验证
+
 验证日期：2026-12-03（用户时区 America/Los_Angeles）。
 
 ## 自动化测试

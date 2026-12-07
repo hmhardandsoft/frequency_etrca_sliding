@@ -50,6 +50,7 @@ class Config:
     test_warmup_seconds: float = .5
     feedback: bool = True
     timing_diagnostics: bool = True
+    gc_policy: str = 'stimulus_paused'
     refresh_rate: int = 120
     target_frequencies: tuple = (9., 10., 11., 12.)
     initial_phases: tuple = (0., 0., 0., 0.)
@@ -58,6 +59,8 @@ class Config:
     catchup_hold_seconds: float = .25
     max_prediction_lag_seconds: float = .1
     fit_timeout_seconds: float = 90.
+    fit_threads: int = 1
+    fit_shutdown_seconds: float = 5.
     no_data_timeout_seconds: float = 3.
     mapping_max_gap_seconds: float = .05
     seed: int = 20261104
@@ -100,8 +103,10 @@ class Config:
         return "segments"
 
     def validate(self):
+        if self.gc_policy not in ('default', 'precollect', 'stimulus_paused'):
+            raise ValueError('gc_policy must be default, precollect or stimulus_paused')
         for key in ("task_m", "fs", "decimation", "filter_order", "training_blocks",
-                    "min_samples", "test_trials_per_target", "refresh_rate", "seed"):
+                    "min_samples", "test_trials_per_target", "refresh_rate", "seed", "fit_threads"):
             if isinstance(getattr(self, key), bool) or not isinstance(getattr(self, key), int):
                 raise ValueError(f"{key} must be an integer")
         if self.test_seed is not None and (isinstance(self.test_seed, bool) or not isinstance(self.test_seed, int)):
@@ -126,7 +131,7 @@ class Config:
             raise ValueError("step_ms must map to whole display frames and divide the stimulus cycle")
         if self.window_size//self.decimation < 4:
             raise ValueError("Window must contain at least four processed samples")
-        if self.training_blocks < 1 or self.min_samples < 2 or self.test_trials_per_target < 1:
+        if self.training_blocks < 1 or self.min_samples < 2 or self.test_trials_per_target < 1 or self.fit_threads < 1:
             raise ValueError("Invalid trial/sample counts")
         if self.train_trial_seconds != 5.:
             raise ValueError("Training trials are fixed at 5 seconds")
@@ -148,13 +153,13 @@ class Config:
         if not 0 < self.notch_hz < self.fs/2 or not np.isfinite(self.notch_q) or self.notch_q <= 0:
             raise ValueError("Invalid notch")
         for name in ("ring_seconds", "catchup_max_seconds", "catchup_hold_seconds", "max_prediction_lag_seconds",
-                     "fit_timeout_seconds", "no_data_timeout_seconds", "mapping_max_gap_seconds"):
+                     "fit_timeout_seconds", "fit_shutdown_seconds", "no_data_timeout_seconds", "mapping_max_gap_seconds"):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be finite and positive")
         if not np.isfinite(self.test_warmup_seconds) or self.test_warmup_seconds < 0:
             raise ValueError("Invalid test warmup")
-        if self.ring_seconds <= self.fit_timeout_seconds+5:
-            raise ValueError("Ring must exceed fit timeout by at least 5 seconds")
+        if int(self.ring_seconds*self.fs) < 1:
+            raise ValueError("Ring must hold at least one sample")
         return self
 
     def to_dict(self):
@@ -378,12 +383,16 @@ class TimeModelBank:
     def ready(self):
         return bool(np.all(self.counts >= self.cfg.min_samples))
 
-    def fit(self):
+    def fit(self, before_slot=None, after_slot=None):
         if self.frozen or not self.ready():
             raise RuntimeError(f"Fit requires complete unfrozen groups: {self.counts.tolist()}")
         for k in range(self.cfg.slot_count):
+            if before_slot is not None:
+                before_slot()
             x, y = np.stack(self.samples[k]), np.asarray(self.labels[k])
             self.banks.append(EnsembleTRCA().fit([x[y == c] for c in range(4)]))
+            if after_slot is not None:
+                after_slot()
         self.frozen = True
         self.samples = self.labels = None
         return self

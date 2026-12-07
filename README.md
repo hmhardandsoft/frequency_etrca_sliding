@@ -27,7 +27,69 @@ uv run python .\frequency_etrca_sliding.py --window-ms 500 --step-ms 50
 实际显示器刷新率必须与配置一致。设备连接使用原项目的 USB8 SDK，
 可用 `--device-name` 指定设备名。运行结果默认写入本目录的 `online_results/`。
 
+## GC 长帧对照
+
+`Config` 与两份正式配置默认 `gc_policy="stimulus_paused"`，与 LDA 的默认策略一致。
+保留 `default`、`precollect` 供定位和对照。只控制显示主进程，采集、解码和拟合进程保持原策略。
+
+| 模式 | 操作 | 检验目的 |
+|---|---|---|
+| `default` | 保留原自动 GC，增加相同诊断 | 新版本基线，观察训练长帧能否复现 |
+| `precollect` | 训练开始提示出现前完整回收一次，之后保留自动 GC | 初始化遗留的 GC 状态是否影响长帧触发 |
+| `stimulus_paused` | 训练和测试提示出现前完整回收；提示等待及连续刺激期间暂停自动 GC | 消除刺激期间 GC 后长帧是否消失，以及内存增长是否可接受 |
+
+`stimulus_paused` 在第一个 DRAIN 空白帧已提交后恢复原 GC 状态；模型安装后的
+CATCHUP 阶段完成测试前回收，清空 `caught_since`，从下一次满足追赶条件开始重新累计
+`catchup_hold_seconds`（默认 0.25 s）的连续就绪时间；不重置阶段超时、刺激帧或测试计时。
+WARMUP 和 ONLINE 共用同一段暂停期，不在 cue 切换时回收。
+退出顺序为清屏并交换、记录结束时间、恢复运行前 GC 开关，再停止进程和保存。
+清屏失败仍恢复 GC，并在 `shutdown.json` 标明没有完成空白交换；外层保护独立恢复并保存 GC 策略。
+frequency 的训练 block 固定，样本不足时终止，没有 LDA 的追加训练回退，因此不新增 `resume_training()`。
+不改变 GC 阈值、刺激序列、窗口、拟合或评分规则。
+
+需要复查 GC 因果关系时，保持同一窗口配置和测试种子，分别运行（实机空采，不添加 `--simulate`）：
+
+```powershell
+uv run python .\frequency_etrca_sliding.py --config .\frequency_config_120hz.json --gc-policy default --test-seed 123
+uv run python .\frequency_etrca_sliding.py --config .\frequency_config_120hz.json --gc-policy precollect --test-seed 123
+uv run python .\frequency_etrca_sliding.py --config .\frequency_config_120hz.json --gc-policy stimulus_paused --test-seed 123
+```
+
+500 ms 时将配置替换为 `frequency_config_120hz_500ms.json`。保留默认 10 个训练 block，
+覆盖此前约 143–148 秒的异常位置；每种模式建议重复三次，交错运行顺序。
+
+检查输出：
+
+- `gc_policy.json`：实际模式、主动回收的阶段与耗时、GC 开关/计数/统计，以及每 5 秒一次
+  的主进程工作集和私有内存（字节；不可用时为 null）。退出时写入，无逐帧磁盘操作。
+- `gc_events.json`：回收代数、起止时间、逻辑阶段、已呈现阶段、最近交换时间、线程、开关及回收统计。
+  `stage_at_start` 与 `presented_stage_at_start/stop` 可区分“状态机已切换”和“空白帧已提交”。
+- `timing_diagnostics_summary.json`：保留全部长间隔，并用 `long_interval_count_by_scope` 分为
+  同一刺激序列内的 `stimulus`、刺激进入/退出或序列变化的 `transition`、空白/等待期的 `non_stimulus`。
+  WARMUP→ONLINE 若 `stimulus_id` 相同仍属 `stimulus`，与 LDA 使用相同口径；不只检查 GC 重叠项。
+- `shutdown.json`：空白交换是否成功、结束时间依据及清理异常；headless 的结束不代表真实屏幕交换。
+- `decoder_batches.csv` 和回放/反馈校验：检查采集、解码和结果一致性。
+
+定位复测时先确认 `default` 能否复现，再对照另外两种模式。所有模式使用相同的新诊断记录，
+旧版六次运行与新插桩模式不是严格配对实验。内存应比较相同时长、相似帧数下的增长；
+保留帧日志本身就会占用内存，不能将所有增长都解释为循环垃圾。
+模拟运行只验证控制流程，不能证明真实显示长帧已消失。
+
 ## 实验设置
+
+拟合由独立的 `online-fitter` 进程完成。训练窗口按 `time_slot` 分块写入
+`fit_input/`；DRAIN 完成后封存，解码进程继续读取原始数据并使用同一个
+因果滤波器和窗口流。拟合进程保存并验证 `frozen_model.joblib` 后退出，
+解码进程安装模型、追上采集，再显示测试开始提示。eTRCA 的权重、模板、
+相关系数计算及实验协议保持不变，没有引入 LDA 的二级分类或 OOF。
+
+`fit_threads=1` 限制拟合数值库线程；`fit_shutdown_seconds=5` 是退出时的
+等待时间，超过后终止拟合进程。`fit_timeout_seconds=90` 覆盖请求拟合至
+模型安装；`ring_seconds=120` 保留原值，但不再要求大于拟合超时。
+`fit_lifecycle.json` 记录封存、拟合、保存、进程退出和模型安装时间。
+`training.json` 的 `fit_seconds` 现在只记录算法拟合耗时，不包含保存。
+训练映射在封存/拟合退出时关闭，临时文件在实验退出且相关进程停止后清理。
+
 
 | 项目 | 默认值 |
 |---|---|
