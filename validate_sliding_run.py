@@ -1,4 +1,4 @@
-"""Replay a trusted local sliding-eTRCA run and audit its saved artifacts.
+"""Replay a trusted local sliding-eTRCA/TDCA run and audit its saved artifacts.
 
 Joblib model files execute Python on load; use only this experiment's outputs.
 """
@@ -13,6 +13,41 @@ from scipy.signal import sosfilt
 from online_core import Config, EpochStream, TimeModelBank, CausalPreprocessor, ONLINE, LABEL
 
 
+def tdca_reference_augmentation(cfg, x, candidate):
+    """Independent, dense-projector formulation for offline audits only."""
+    x = np.asarray(x)
+    dc = x-x.mean(axis=-1, keepdims=True)
+    n, channels = dc.shape[-1], dc.shape[-2]
+    delayed = np.zeros((*dc.shape[:-2], channels*(cfg.tdca_delays+1), n))
+    for lag in range(cfg.tdca_delays+1):
+        delayed[..., lag*channels:(lag+1)*channels, :n-lag] = dc[..., lag:]
+    phase = 2*np.pi*cfg.target_frequencies[candidate]*np.arange(n)/(cfg.fs/cfg.decimation)
+    refs = np.array([wave(h*phase) for h in range(1, cfg.tdca_harmonics+1)
+                     for wave in (np.sin, np.cos)]).T
+    u, s, _ = np.linalg.svd(refs, full_matrices=False)
+    q = u[:, s > np.finfo(float).eps*max(refs.shape)*s[0]]
+    augmented = np.concatenate((delayed, delayed@(q@q.T)), axis=-1)
+    return augmented-augmented.mean(axis=-1, keepdims=True)
+
+
+def tdca_reference_statistics(cfg, groups):
+    groups = [tdca_reference_augmentation(cfg, x, c) for c, x in enumerate(groups)]
+    counts = np.array([len(x) for x in groups])
+    centers = np.stack([x.mean(axis=0) for x in groups])
+    mean = np.average(centers, axis=0, weights=counts)
+    within = sum((trial-center)@(trial-center).T
+                 for group, center in zip(groups, centers) for trial in group)
+    between = sum(count*(center-mean)@(center-mean).T for count, center in zip(counts, centers))
+    within += np.eye(len(within))*cfg.tdca_regularization*np.trace(within)/len(within)
+    return centers, mean, within, between
+
+
+def tdca_reference_scores(cfg, model, x):
+    return np.array([np.corrcoef(
+        (model.weights@(tdca_reference_augmentation(cfg, x, c)-model.mean)).ravel(),
+        template)[0, 1] for c, template in enumerate(model.templates)])
+
+
 def validate(run):
     run = Path(run)
     read = lambda name: json.loads((run/name).read_text(encoding='utf-8'))
@@ -23,7 +58,8 @@ def validate(run):
         if not condition:
             errors.append(message)
     check(summary['completed'] and not summary['error'], 'Experiment not completed')
-    check(summary['test_method_order'] == ['eTRCA'] and len(summary['tests']) == 1, 'Expected one eTRCA test')
+    check(summary['test_method_order'] == [cfg.method] and len(summary['tests']) == 1,
+          f'Expected one {cfg.method} test')
     check(summary['training_blocks_used'] == cfg.training_blocks, 'Training block count mismatch')
     check(summary['train_space_accepted_at'] is not None, 'Missing training start input')
     events = read('events.json')
@@ -47,7 +83,7 @@ def validate(run):
         check(all(stop-e['time'] >= e['duration_requested']-1e-8 for e,stop in zip(group,stops)), 'Truncated trial')
     with (run/'decoder_batches.csv').open(encoding='utf-8-sig', newline='') as f:
         batches = list(csv.DictReader(f))
-    model = joblib.load(run/'frozen_model.joblib')['models']['eTRCA']
+    model = joblib.load(run/'frozen_model.joblib')['models'][cfg.method]
     check(model.frozen and json.dumps(model.cfg.to_dict(),sort_keys=True) ==
           json.dumps(cfg.to_dict(),sort_keys=True), 'Frozen model/config mismatch')
     check(len(model.banks) == cfg.slot_count, 'Wrong model count')
@@ -92,10 +128,13 @@ def validate(run):
                     if p['scores'] is not None:
                         label,scores = model.predict(e.time_slot,e.x)
                         check(label+1 == p['prediction'] and np.allclose(scores,p['scores'],rtol=1e-9,atol=1e-10), 'Prediction replay mismatch')
-                        # Independent eTRCA score formula, without model.scores/correlation.
+                        # Independent score formulas, without model.scores/correlation.
                         m = model.banks[e.time_slot]
-                        z = (m.weights.T@e.x).ravel()
-                        direct = [np.corrcoef(z,(m.weights.T@t).ravel())[0,1] for t in m.templates]
+                        if cfg.method == 'TDCA':
+                            direct = tdca_reference_scores(cfg, m, e.x)
+                        else:
+                            z = (m.weights.T@e.x).ravel()
+                            direct = [np.corrcoef(z,(m.weights.T@t).ravel())[0,1] for t in m.templates]
                         check(np.allclose(direct,scores,atol=1e-10), 'Independent score mismatch')
                         score_checks += 1
         check(seen == set(saved), 'Unreconstructed saved predictions')
@@ -104,6 +143,19 @@ def validate(run):
         check(np.array_equal(bank.counts,model.counts) and bank.ready(), 'Frozen counts/incomplete groups')
         for k,m in enumerate(model.banks):
             samples, labels = np.stack(bank.samples[k]), np.asarray(bank.labels[k])
+            if cfg.method == 'TDCA':
+                centers, mean, within, between = tdca_reference_statistics(
+                    cfg, [samples[labels == c] for c in range(4)])
+                check(np.allclose(mean, m.mean, atol=1e-10), 'TDCA mean mismatch')
+                templates = (m.weights@(centers-mean)).reshape(4, -1)
+                templates -= templates.mean(axis=1, keepdims=True)
+                templates /= np.linalg.norm(templates, axis=1, keepdims=True)
+                check(np.allclose(templates, m.templates, atol=1e-9), 'TDCA template mismatch')
+                for w in m.weights:
+                    value = (w@between@w)/(w@within@w)
+                    residual = np.linalg.norm(between@w-value*within@w)/max(np.linalg.norm(between@w), 1e-12)
+                    check(residual < 1e-6, 'TDCA eigenvector residual')
+                continue
             for c in range(4):
                 trials = samples[labels==c]
                 check(np.allclose(trials.mean(axis=0),m.templates[c],atol=1e-10), 'Template mean mismatch')
@@ -120,7 +172,7 @@ def validate(run):
     check(score_checks > 0,'No classified windows')
     feedback = read('feedback_validation.json')
     check(feedback.get('passed',False), 'Feedback audit failed')
-    report = dict(passed=not errors, errors=errors, simulated=summary['simulated'],
+    report = dict(passed=not errors, errors=errors, simulated=summary['simulated'], method=cfg.method,
                   window_ms=cfg.window_ms, step_ms=cfg.step_ms, time_slots=cfg.slot_count,
                   training_windows=len(bank.training_index), training_count_min=int(bank.counts.min()),
                   replayed_predictions=len(replayed), independent_score_checks=score_checks,

@@ -23,3 +23,11 @@ smoke_*/
 *.log
 *.etl
 *.etl.*
+
+# Local tests, analysis outputs and scratch work (keep already tracked files).
+test_*.py
+*_test.py
+tests/
+.test_tmp/
+/analysis_*/
+/.lda_display_work/

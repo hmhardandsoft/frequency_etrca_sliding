@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Frequency-coded SSVEP: cued calibration -> frozen eTRCA -> one balanced online test.
+"""Frequency-coded SSVEP: cued calibration -> frozen decoder -> one balanced online test.
 
 Run --help. Hardware/display are opened only by main(), never on import.
 """
@@ -26,6 +26,7 @@ from fit_runtime import (FitControl, TrainingStore, fitting_worker, load_model,
 from gc_runtime import MainThreadGC, GC_POLICIES
 from util import SharedState
 from timing_diagnostics import TimingDiagnostics
+from waiting_diagnostics import WaitingDiagnostics, waiting_sleep, validate_options
 from pipeline_diagnostics import write_pipeline_report
 from render_trace import RenderTraceContext
 from feedback_progress import PredictionEvents, FeedbackProgress, draw_cue_progress
@@ -259,12 +260,12 @@ def decoder_worker(share, cfg, output, method_order, fit_control, task_id):
                     model = load_model(Path(output)/'frozen_model.joblib', cfg, task_id)
                     if not np.array_equal(model.counts, bank.counts):
                         raise RuntimeError('Installed model training counts mismatch')
-                    models = {"eTRCA": model}
+                    models = {cfg.method: model}
                     lifecycle = fit_control.report()
                     fit_seconds = lifecycle['fit_finished']-lifecycle['fit_started']
                     fit_control.mark('model_installed')
                     share.frozen.value = True
-                    print(f"[Decoder] eTRCA installed; fit={fit_seconds:.3f}s", flush=True)
+                    print(f"[Decoder] {cfg.method} installed; fit={fit_seconds:.3f}s", flush=True)
                 start, rows = read_rows(share)
                 if len(rows):
                     processed_at = time.perf_counter()
@@ -384,8 +385,8 @@ class Schedule:
         self.cfg, self.rng = cfg, random.Random(cfg.seed)
         self.test_seed = cfg.test_seed if cfg.test_seed is not None else secrets.randbits(64)
         order_rng = random.Random(self.test_seed)
-        self.method_order = list(METHODS)
-        self.test_seeds = [order_rng.getrandbits(64) for _ in METHODS]
+        self.method_order = [cfg.method]
+        self.test_seeds = [order_rng.getrandbits(64) for _ in self.method_order]
         self.test_rngs = [random.Random(seed) for seed in self.test_seeds]
         self.test_records = [dict(test_id=i+1, method=method, cue_seed=self.test_seeds[i],
                                   stop_mode="segments", trials_per_target=cfg.test_trials_per_target,
@@ -567,10 +568,11 @@ def present_state(share, cfg, schedule, frame, intensities, timestamp):
         share.stimulus_intensity.value = intensities[0]
 
 
-def run_live(cfg, output, simulate=False, headless=False, device_name=None):
+def run_live(cfg, output, simulate=False, headless=False, device_name=None, waiting_sleep_ms=0.):
+    validate_options(False, waiting_sleep_ms, simulate, headless)
     gc_control = MainThreadGC(cfg.gc_policy)
     try:
-        return _run_live(cfg, output, gc_control, simulate, headless, device_name)
+        return _run_live(cfg, output, gc_control, simulate, headless, device_name, waiting_sleep_ms)
     finally:
         # Restore/save even if setup, display, worker or report cleanup fails.
         gc_control.restore()
@@ -580,9 +582,10 @@ def run_live(cfg, output, simulate=False, headless=False, device_name=None):
             print(f"[GC] Could not save policy record: {exc}", flush=True)
 
 
-def _run_live(cfg, output, gc_control, simulate=False, headless=False, device_name=None):
+def _run_live(cfg, output, gc_control, simulate=False, headless=False, device_name=None, waiting_sleep_ms=0.):
     if headless and not simulate:
         raise ValueError("--headless is only for synthetic software tests")
+    effective_waiting_sleep_ms = 10. if headless and waiting_sleep_ms == 0 else waiting_sleep_ms
     share = OnlineState(cfg)
     feedback = FeedbackProgress()
     feedback_cursor = 0
@@ -598,9 +601,13 @@ def _run_live(cfg, output, gc_control, simulate=False, headless=False, device_na
     online_end = None
     train_ready_time = train_prompt_time = train_space_accepted_at = None
     timing = TimingDiagnostics(cfg.timing_diagnostics)
+    waiting_timing = WaitingDiagnostics(cfg.timing_diagnostics)
     render_trace = RenderTraceContext(output, enabled=cfg.timing_diagnostics)
     training_gc_prepared = test_gc_prepared = False
     try:
+        write_json(Path(output)/"run_options.json", dict(
+            waiting_sleep_ms=waiting_sleep_ms, effective_waiting_sleep_ms=effective_waiting_sleep_ms,
+            simulated=simulate, headless=headless, waiting_diagnostics=cfg.timing_diagnostics))
         if not headless:
             import glfw
             import SSVEP_stimulator as graphics
@@ -647,7 +654,9 @@ def _run_live(cfg, output, gc_control, simulate=False, headless=False, device_na
                 if glfw.window_should_close(stim.window):
                     return_code = 0
                     break
+                waiting_timing.begin()
                 graphics.glClear(graphics.GL_COLOR_BUFFER_BIT)
+                waiting_timing.mark("clear_end")
                 if ready:
                     if not train_prompt_visible:
                         stim._space_pressed = False  # Discard any key pressed during connection/warmup.
@@ -655,12 +664,19 @@ def _run_live(cfg, output, gc_control, simulate=False, headless=False, device_na
                     stim._draw_centered_text_5x7("PRESS SPACE TO START", pixel_size=3.)
                 else:
                     stim._space_pressed = False
+                waiting_timing.mark("draw_end")
+                waiting_timing.mark("swap_before")
                 glfw.swap_buffers(stim.window)
+                waiting_timing.mark("swap_after")
                 if ready and not train_prompt_visible:
                     train_prompt_time = time.perf_counter()
                 glfw.poll_events()
                 train_prompt_visible = bool(ready)
-            time.sleep(.01)
+                waiting_timing.mark("poll_end")
+                waiting_timing.mark("prompt_visible", int(train_prompt_visible))
+            waiting_timing.mark("sleep_before")
+            waiting_sleep(effective_waiting_sleep_ms)
+            waiting_timing.mark("sleep_after")
         if return_code is not None:
             return return_code
         share.start_requested.value = True
@@ -956,6 +972,9 @@ def _run_live(cfg, output, gc_control, simulate=False, headless=False, device_na
                        training_segments_presented=training_segments_presented,
                        train_ready_time=train_ready_time, train_prompt_time=train_prompt_time,
                        train_space_accepted_at=train_space_accepted_at,
+                       waiting_sleep_ms=waiting_sleep_ms,
+                       train_wait_seconds=(train_space_accepted_at-train_prompt_time
+                           if train_prompt_time is not None and train_space_accepted_at is not None else None),
                        test_seed=schedule.test_seed, test_method_order=schedule.method_order,
                        tests=tests, online_stop_mode=cfg.online_stop_mode,
                        metadata_columns=metadata_columns(cfg.task_m), stage_codes=dict(enumerate(STAGES)),
@@ -972,6 +991,7 @@ def _run_live(cfg, output, gc_control, simulate=False, headless=False, device_na
         except Exception as exc:
             write_json(Path(output)/'feedback_validation_error.json', dict(error=str(exc)))
         timing.save(output, frames, cfg.refresh_rate, headless=headless)
+        waiting_timing.save(output, waiting_sleep_ms, train_prompt_time, train_space_accepted_at)
         # Offline only: never modify experimental completion or predictions on report failure.
         try:
             write_pipeline_report(output)
@@ -1023,8 +1043,11 @@ def draw_frame(stim, graphics, cfg, stage, label, prediction, intensities, timin
     return feedback_draw_seconds
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, method=None):
+    description = __doc__
+    if method is not None:
+        description += f'\nThis entry point selects {method}, overriding the config method only.'
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--window-ms", type=float)
     parser.add_argument("--step-ms", type=float)
@@ -1032,18 +1055,28 @@ def main(argv=None):
     parser.add_argument("--test-trials-per-target", type=int)
     parser.add_argument("--min-samples", type=int)
     parser.add_argument("--test-seed", type=int)
+    parser.add_argument("--tdca-delays", type=int, help="Maximum shift in processed samples (default 5)")
+    parser.add_argument("--tdca-harmonics", type=int, help="Reference harmonic count (default 3)")
+    parser.add_argument("--tdca-n-components", type=int, help="TDCA spatial components (default 8)")
+    parser.add_argument("--tdca-regularization", type=float, help="Relative within-class ridge (default 1e-6)")
     parser.add_argument("--enable-rereference", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--timing-diagnostics", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--gc-policy", choices=GC_POLICIES, help="Main-process GC timing experiment")
+    parser.add_argument("--waiting-sleep-ms", type=float, default=0.,
+                        help="Extra startup wait sleep in ms (default 0; no extra sleep with a display)")
     parser.add_argument("--device-name")
     parser.add_argument("--simulate", action="store_true")
     parser.add_argument("--headless", action="store_true", help="Synthetic test only; emulates SPACE inputs")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     try:
+        validate_options(False, args.waiting_sleep_ms, args.simulate, args.headless)
         cfg = Config(**json.loads(args.config.read_text(encoding="utf-8-sig"))) if args.config else Config()
+        if method is not None:
+            cfg.method = method
         for key in ("window_ms", "step_ms", "training_blocks", "test_trials_per_target", "min_samples",
-                    "test_seed", "enable_rereference", "timing_diagnostics", "gc_policy"):
+                    "test_seed", "enable_rereference", "timing_diagnostics", "gc_policy",
+                    "tdca_delays", "tdca_harmonics", "tdca_n_components", "tdca_regularization"):
             if getattr(args, key) is not None:
                 setattr(cfg, key, getattr(args, key))
         cfg.validate()
@@ -1061,7 +1094,7 @@ def main(argv=None):
         slots=[dict(time_slot=k, start_frame_mod=k*cfg.step_frames,
                     start_ms=k*cfg.step_ms) for k in range(cfg.slot_count)],
         alignment="Window start on displayed-frame grid; batched host snapshots, not physical light onset"))
-    return run_live(cfg, output, args.simulate, args.headless, args.device_name)
+    return run_live(cfg, output, args.simulate, args.headless, args.device_name, args.waiting_sleep_ms)
 
 
 if __name__ == "__main__":

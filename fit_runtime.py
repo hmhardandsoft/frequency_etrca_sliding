@@ -1,4 +1,4 @@
-"""File-backed calibration and process-isolated fitting for time-slot eTRCA."""
+"""File-backed calibration and process-isolated fitting for time-slot decoders."""
 from dataclasses import replace
 import json
 import multiprocessing as mp
@@ -10,7 +10,7 @@ import joblib
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from online_core import TimeModelBank
+from online_core import TimeModelBank, EnsembleTRCA, ZeroPaddedTDCA
 
 
 EVENTS = ('snapshot_started', 'snapshot_sealed', 'fit_started', 'fit_finished',
@@ -87,14 +87,21 @@ def load_model(path, cfg, task_id):
     if (result.get('schema') != 1 or result.get('task_id') != task_id or
             json.dumps(result['config'], sort_keys=True) != json.dumps(cfg.to_dict(), sort_keys=True)):
         raise ValueError('Model task/config mismatch')
-    bank = result['models']['eTRCA']
+    if set(result['models']) != {cfg.method}:
+        raise ValueError('Model algorithm mismatch')
+    bank = result['models'][cfg.method]
     if (not bank.frozen or len(bank.banks) != cfg.slot_count or
             bank.cfg.to_dict() != cfg.to_dict() or not bank.ready() or
             bank.counts.shape != (cfg.slot_count, cfg.task_m) or
             bank.samples is not None or bank.labels is not None):
         raise ValueError('Invalid frozen time-slot bank')
     for model in bank.banks:
-        if (model.weights.shape != (len(cfg.eeg_channels), cfg.task_m) or
+        if cfg.method == 'TDCA':
+            if not isinstance(model, ZeroPaddedTDCA):
+                raise ValueError('Expected a TDCA model')
+            model.validate_state(cfg)
+        elif (not isinstance(model, EnsembleTRCA) or
+                model.weights.shape != (len(cfg.eeg_channels), cfg.task_m) or
                 model.templates.shape != (cfg.task_m, len(cfg.eeg_channels), cfg.window_size//cfg.decimation) or
                 not np.isfinite(model.weights).all() or not np.isfinite(model.templates).all()):
             raise ValueError('Invalid eTRCA weights/templates')
@@ -141,7 +148,7 @@ def fitting_worker(share, cfg, output, control, task_id):
             check_cancelled()
             temporary = output/'frozen_model.joblib.tmp'
             joblib.dump(dict(schema=1, task_id=task_id, config=cfg.to_dict(),
-                             models={'eTRCA': bank}), temporary)
+                             models={cfg.method: bank}), temporary)
             restored = load_model(temporary, cfg, task_id)
             for slot, x in enumerate(probes):
                 label, scores = bank.predict(slot, x)

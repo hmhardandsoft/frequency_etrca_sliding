@@ -27,6 +27,35 @@ uv run python .\frequency_etrca_sliding.py --window-ms 500 --step-ms 50
 实际显示器刷新率必须与配置一致。设备连接使用原项目的 USB8 SDK，
 可用 `--device-name` 指定设备名。运行结果默认写入本目录的 `online_results/`。
 
+## TDCA 入口
+
+`D:\experiment\frequency_tdca_sliding.py` 与本目录的同名入口使用这套共享框架，
+只将算法切换为 TDCA。现有配置中的通道、滤波、降采样、窗口、训练和反馈设置均保留。
+同一运行只测试所选的一种算法；原 eTRCA 入口和默认配置继续使用 eTRCA。
+
+```powershell
+cd D:\experiment\frequency_etrca_sliding
+uv run python ..\frequency_tdca_sliding.py --config .\frequency_config_120hz.json
+uv run python ..\frequency_tdca_sliding.py --config .\frequency_config_120hz_500ms.json
+```
+
+TDCA 默认参数为 `tdca_delays=5`、`tdca_harmonics=3`、`tdca_n_components=8`、
+`tdca_regularization=1e-6`，可在 JSON 中设置，或用 `--tdca-delays`、
+`--tdca-harmonics`、`--tdca-n-components`、`--tdca-regularization` 覆盖。
+入口将配置的 `method` 覆盖为 `TDCA`，实际生效配置保存在结果目录的 `config.json`。
+结果默认仍写入共享框架的 `online_results/`，可通过 `--output` 指定独立目录。
+
+算法位于 `tdca.py`：每个时间槽联合训练四类，分别使用 9、10、11、12 Hz
+对应的正余弦谐波参考投影。训练与预测都只使用当前窗口，移位后尾部补零；
+5 点延迟在当前 1000 Hz 处理采样率下为 5 ms，包含原始副本共 6 组通道。
+预测遍历四个候选投影，不使用在线提示标签选择投影。没有增加滤波器组或额外 EEG 样本。
+这是基于 MetaBCI TDCA 与 `paired_decoder_1.py` 的一致零填充在线适配版。
+
+软件验证：`uv run python -m unittest test_sliding_tdca test_sliding_etrca test_fit_runtime`。
+录制回放验证：`uv run python validate_sliding_run.py <结果目录>`，支持两种算法。
+比较参数时固定预处理与窗口设置，使用按试次或训练块划分的训练集内部验证；
+在线测试只评估选定参数。模拟结果仅验证软件流程，不代表人体识别率或真实显示时序。
+
 ## GC 长帧对照
 
 `Config` 与两份正式配置默认 `gc_policy="stimulus_paused"`，与 LDA 的默认策略一致。
@@ -183,3 +212,16 @@ uv run python .\validate_sliding_run.py .\smoke_example
 - `util.py`、`usb_acquisition_benchmark.py`：共享采集状态与 SDK 连接辅助。
 
 新目录使用独立本地 Git 仓库。实验输出、模型、虚拟环境和模拟运行目录均不提交。
+
+## 训练前等待休眠
+
+`--waiting-sleep-ms` 默认 **0**：训练前等待画面继续绘制、交换缓冲和处理事件，
+循环末尾不额外休眠，也不调用 `sleep(0)`。保留 `glfw.swap_interval(1)` 的垂直同步。
+设置 `--waiting-sleep-ms 10` 可恢复原来的额外10 ms休眠进行对照；参数必须是有限非负数。
+无窗口模拟没有垂直同步，参数为0时仍使用10 ms轮询休眠。
+
+`run_options.json` 保存请求值与 `effective_waiting_sleep_ms` 实际值；
+`summary.json` 保存 `waiting_sleep_ms` 和提示到空格接受的 `train_wait_seconds`。
+开启时序诊断时，额外保存 `waiting_frame_timing.csv` 和 `waiting_timing_summary.json`，
+记录 clear、swap、事件处理和休眠的主机时间戳，结束后写盘。
+等待日志与刺激长帧统计分开。测试前等待、刺激序列、解码和拟合规则保持原流程。

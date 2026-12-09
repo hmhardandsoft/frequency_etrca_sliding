@@ -1,4 +1,4 @@
-"""Causal sliding-window ensemble TRCA; features are channel x time.
+"""Causal sliding-window eTRCA/TDCA; features are channel x time.
 
 Sample intervals are stop-exclusive. Display metadata is a batched host
 snapshot, not a measured physical light onset.
@@ -10,8 +10,9 @@ from functools import reduce
 import numpy as np
 from scipy.signal import butter, iirnotch, tf2sos, sosfilt
 from scipy.linalg import eigh
+from tdca import ZeroPaddedTDCA
 
-METHODS = ("eTRCA",)
+METHODS = ("eTRCA", "TDCA")
 WAIT, TRAIN, DRAIN, FIT, CATCHUP, ONLINE, END = range(7)
 WAIT_TEST, WARMUP = 7, 8
 STAGES = ("waiting", "training", "draining", "fitting", "catchup", "online", "ended",
@@ -65,6 +66,10 @@ class Config:
     mapping_max_gap_seconds: float = .05
     seed: int = 20261104
     test_seed: int | None = None
+    tdca_delays: int = 5
+    tdca_harmonics: int = 3
+    tdca_n_components: int = 8
+    tdca_regularization: float = 1e-6
 
     @property
     def window_size(self):
@@ -111,8 +116,8 @@ class Config:
                 raise ValueError(f"{key} must be an integer")
         if self.test_seed is not None and (isinstance(self.test_seed, bool) or not isinstance(self.test_seed, int)):
             raise ValueError("test_seed must be an integer or null")
-        if self.task_m != 4 or self.method != "eTRCA" or self.fs != 2000:
-            raise ValueError("Require four classes, eTRCA, and FS=2000")
+        if self.task_m != 4 or self.method not in METHODS or self.fs != 2000:
+            raise ValueError("Require four classes, eTRCA or TDCA, and FS=2000")
         if self.refresh_rate <= 0 or self.decimation not in (1, 2):
             raise ValueError("Invalid refresh rate or decimation")
         if (len(self.target_frequencies) != 4 or len(set(self.target_frequencies)) != 4 or
@@ -160,6 +165,21 @@ class Config:
             raise ValueError("Invalid test warmup")
         if int(self.ring_seconds*self.fs) < 1:
             raise ValueError("Ring must hold at least one sample")
+        if self.method == 'TDCA':
+            for name in ('tdca_delays', 'tdca_harmonics', 'tdca_n_components'):
+                value = getattr(self, name)
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise ValueError(f'{name} must be an integer')
+            points = self.window_size//self.decimation
+            if not 0 <= self.tdca_delays < points:
+                raise ValueError('tdca_delays must be shorter than the processed window')
+            if not 1 <= self.tdca_n_components <= len(self.eeg_channels)*(self.tdca_delays+1):
+                raise ValueError('tdca_n_components exceeds augmented channel count')
+            if (self.tdca_harmonics < 1 or 2*self.tdca_harmonics >= points or
+                    max(self.target_frequencies)*self.tdca_harmonics >= self.fs/(2*self.decimation)):
+                raise ValueError('TDCA harmonics require 2*harmonics < points and frequencies below Nyquist')
+            if not np.isfinite(self.tdca_regularization) or self.tdca_regularization <= 0:
+                raise ValueError('tdca_regularization must be finite and positive')
         return self
 
     def to_dict(self):
@@ -390,7 +410,17 @@ class TimeModelBank:
             if before_slot is not None:
                 before_slot()
             x, y = np.stack(self.samples[k]), np.asarray(self.labels[k])
-            self.banks.append(EnsembleTRCA().fit([x[y == c] for c in range(4)]))
+            if self.cfg.method == 'TDCA':
+                model = ZeroPaddedTDCA(
+                    self.cfg.window_size//self.cfg.decimation, self.cfg.fs/self.cfg.decimation,
+                    self.cfg.target_frequencies, delays=self.cfg.tdca_delays,
+                    harmonics=self.cfg.tdca_harmonics, n_components=self.cfg.tdca_n_components,
+                    regularization=self.cfg.tdca_regularization)
+            elif self.cfg.method == 'eTRCA':
+                model = EnsembleTRCA()
+            else:
+                raise ValueError(f'Unsupported method: {self.cfg.method}')
+            self.banks.append(model.fit([x[y == c] for c in range(4)]))
             if after_slot is not None:
                 after_slot()
         self.frozen = True
@@ -406,7 +436,7 @@ class TimeModelBank:
             raise ValueError("Invalid prediction window")
         scores = self.banks[time_slot].scores(x)
         if not np.isfinite(scores).all():
-            raise ValueError("Nonfinite eTRCA scores")
+            raise ValueError(f"Nonfinite {self.cfg.method} scores")
         return int(np.argmax(scores)), scores
 
 
